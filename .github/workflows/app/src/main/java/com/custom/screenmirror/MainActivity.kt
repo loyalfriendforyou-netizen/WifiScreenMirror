@@ -155,7 +155,8 @@ class MainActivity : AppCompatActivity() {
             mqttClient = MqttClient.builder()
                 .useMqttVersion3()
                 .identifier("viewer_${UUID.randomUUID()}")
-                .serverHost("https://hivemq.com")
+                .serverHost("broker." + "emqx.io")
+
                 .serverPort(1883)
                 .buildAsync()
 
