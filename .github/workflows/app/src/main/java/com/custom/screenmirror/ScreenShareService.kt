@@ -4,38 +4,35 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
-import android.media.MediaCodec
-import android.media.MediaCodecInfo
-import android.media.MediaFormat
+import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
-import android.view.Surface
 import androidx.core.app.NotificationCompat
 import com.hivemq.client.mqtt.MqttClient
 import com.hivemq.client.mqtt.datatypes.MqttQos
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient
+import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 class ScreenShareService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var mediaCodec: MediaCodec? = null
-    private var inputSurface: Surface? = null
+    private var imageReader: ImageReader? = null
     private var mqttClient: Mqtt3AsyncClient? = null
     private var handlerThread: HandlerThread? = null
 
+    private var lastFrameTime = 0L
     @Volatile
     private var isConnected = false
-    @Volatile
-    private var isRunning = false
-    private var spsPpsConfig: ByteArray? = null
-    private var sequenceNumber = 0
-    private var lastSyncTime = 0L
+    private val isSendingFrame = AtomicBoolean(false)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
@@ -54,7 +51,7 @@ class ScreenShareService : Service() {
 
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "mirror_channel")
-            .setContentTitle("H.264 Трансляция ($modeName)")
+            .setContentTitle("Трансляция WebP ($modeName)")
             .setContentText("Комната: $roomCode")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .build()
@@ -74,7 +71,7 @@ class ScreenShareService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && data != null) {
-            startMqttAndH264(resultCode, data, roomCode, qualityMode)
+            startMqttAndProjection(resultCode, data, roomCode, qualityMode)
         } else {
             stopSelf()
         }
@@ -82,9 +79,8 @@ class ScreenShareService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startMqttAndH264(resultCode: Int, data: Intent, roomCode: String, qualityMode: Int) {
-        val topic = "custom_screen_mirror/$roomCode/h264"
-        sequenceNumber = 0
+    private fun startMqttAndProjection(resultCode: Int, data: Intent, roomCode: String, qualityMode: Int) {
+        val topic = "custom_screen_mirror/$roomCode/frame"
 
         mqttClient = MqttClient.builder()
             .useMqttVersion3()
@@ -109,150 +105,103 @@ class ScreenShareService : Service() {
         }, Handler(Looper.getMainLooper()))
 
         val targetWidth: Int
-        val bitrate: Int
-        val fps: Int
+        val frameIntervalMs: Long
+        val webpQuality: Int
 
         when (qualityMode) {
-            0 -> { // Эконом
+            0 -> { // Эконом (максимальная скорость на слабом 4G)
                 targetWidth = 360
-                bitrate = 350_000
-                fps = 15
+                frameIntervalMs = 70L
+                webpQuality = 40
             }
-            2 -> { // HD
+            2 -> { // HD (высокая чёткость)
                 targetWidth = 640
-                bitrate = 900_000
-                fps = 24
+                frameIntervalMs = 45L
+                webpQuality = 65
             }
-            else -> { // Стандарт
+            else -> { // Стандарт (баланс скорости и резкости)
                 targetWidth = 480
-                bitrate = 550_000
-                fps = 20
+                frameIntervalMs = 55L
+                webpQuality = 50
             }
         }
 
         val metrics = resources.displayMetrics
         val aspectRatio = metrics.heightPixels.toFloat() / metrics.widthPixels.toFloat()
-        val width = (targetWidth / 16) * 16
-        val height = (((width * aspectRatio).toInt()) / 16) * 16
+        val width = targetWidth
+        val height = (width * aspectRatio).toInt()
         val density = metrics.densityDpi
 
-        try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    setInteger(MediaFormat.KEY_LATENCY, 0)
-                }
-            }
-
-            mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                inputSurface = createInputSurface()
-                start()
-            }
-
-            virtualDisplay = mediaProjection?.createVirtualDisplay(
-                "H264MirrorDisplay",
-                width,
-                height,
-                density,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                inputSurface,
-                null,
-                null
-            )
-
-            isRunning = true
-            handlerThread = HandlerThread("H264EncodeThread").apply { start() }
-            Handler(handlerThread!!.looper).post {
-                encodeLoop(topic, width, height)
-            }
-        } catch (e: Exception) {
-            stopSelf()
-        }
-    }
-    private fun encodeLoop(topic: String, width: Int, height: Int) {
-        val bufferInfo = MediaCodec.BufferInfo()
-
-        while (isRunning) {
-            val codec = mediaCodec ?: break
-
-            // Принудительно запрашиваем свежий I-кадр каждые 800 мс для быстрого восстановления при скролле
+        handlerThread = HandlerThread("ScreenCaptureThread").apply { start() }
+        val bgHandler = Handler(handlerThread!!.looper)
+        imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        imageReader?.setOnImageAvailableListener({ reader ->
+            val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            if (now - lastSyncTime >= 800L) {
-                lastSyncTime = now
-                try {
-                    val params = Bundle().apply {
-                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
-                    }
-                    codec.setParameters(params)
-                } catch (_: Exception) {}
+
+            // Пропускаем кадр, если не прошёл интервал, нет сети или предыдущий кадр ещё уходит в сеть
+            if (now - lastFrameTime < frameIntervalMs || !isConnected || !isSendingFrame.compareAndSet(false, true)) {
+                image.close()
+                return@setOnImageAvailableListener
             }
+            lastFrameTime = now
 
             try {
-                val outputBufferId = codec.dequeueOutputBuffer(bufferInfo, 20_000)
-                if (outputBufferId >= 0) {
-                    val encodedData = codec.getOutputBuffer(outputBufferId)
-                    if (encodedData != null && bufferInfo.size > 0) {
-                        encodedData.position(bufferInfo.offset)
-                        encodedData.limit(bufferInfo.offset + bufferInfo.size)
+                val planes = image.planes
+                val buffer: ByteBuffer = planes[0].buffer
+                val pixelStride = planes[0].pixelStride
+                val rowStride = planes[0].rowStride
+                val rowPadding = rowStride - pixelStride * width
 
-                        val outBytes = ByteArray(bufferInfo.size)
-                        encodedData.get(outBytes)
+                val bitmap = Bitmap.createBitmap(
+                    width + rowPadding / pixelStride,
+                    height,
+                    Bitmap.Config.ARGB_8888
+                )
+                bitmap.copyPixelsFromBuffer(buffer)
+                val croppedBitmap = Bitmap.createBitmap(bitmap, 0, 0, width, height)
+                bitmap.recycle()
 
-                        val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        val isKeyFrame = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+                val out = ByteArrayOutputStream()
+                val compressFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Bitmap.CompressFormat.WEBP_LOSSY
+                } else {
+                    @Suppress("DEPRECATION")
+                    Bitmap.CompressFormat.WEBP
+                }
+                croppedBitmap.compress(compressFormat, webpQuality, out)
+                croppedBitmap.recycle()
 
-                        if (isConfig) {
-                            spsPpsConfig = outBytes
-                        } else if (isConnected) {
-                            val seq = ++sequenceNumber
-                            val payloadToSend = if (isKeyFrame && spsPpsConfig != null) {
-                                packKeyFrame(seq, width, height, spsPpsConfig!!, outBytes)
-                            } else {
-                                packPFrame(seq, outBytes)
-                            }
+                val future = mqttClient?.publishWith()
+                    ?.topic(topic)
+                    ?.qos(MqttQos.AT_MOST_ONCE)
+                    ?.payload(out.toByteArray())
+                    ?.send()
 
-                            mqttClient?.publishWith()
-                                ?.topic(topic)
-                                ?.qos(MqttQos.AT_MOST_ONCE)
-                                ?.payload(payloadToSend)
-                                ?.send()
-                        }
+                if (future != null) {
+                    future.whenComplete { _, _ ->
+                        isSendingFrame.set(false)
                     }
-                    codec.releaseOutputBuffer(outputBufferId, false)
+                } else {
+                    isSendingFrame.set(false)
                 }
             } catch (_: Exception) {
-                if (!isRunning) break
+                isSendingFrame.set(false)
+            } finally {
+                image.close()
             }
-        }
-    }
+        }, bgHandler)
 
-    // Ключевой кадр: [0x01] [seq: 4B] [w: 2B] [h: 2B] [configLen: 2B] [SPS/PPS] [IDR Frame]
-    private fun packKeyFrame(seq: Int, w: Int, h: Int, config: ByteArray, frame: ByteArray): ByteArray {
-        val buf = ByteBuffer.allocate(1 + 4 + 2 + 2 + 2 + config.size + frame.size)
-        buf.put(0x01.toByte())
-        buf.putInt(seq)
-        buf.putShort(w.toShort())
-        buf.putShort(h.toShort())
-        buf.putShort(config.size.toShort())
-        buf.put(config)
-        buf.put(frame)
-        return buf.array()
-    }
-
-    // P-кадр: [0x00] [seq: 4B] [P-Frame]
-    private fun packPFrame(seq: Int, frame: ByteArray): ByteArray {
-        val buf = ByteBuffer.allocate(1 + 4 + frame.size)
-        buf.put(0x00.toByte())
-        buf.putInt(seq)
-        buf.put(frame)
-        return buf.array()
+        virtualDisplay = mediaProjection?.createVirtualDisplay(
+            "InternetMirrorDisplay",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            imageReader?.surface,
+            null,
+            bgHandler
+        )
     }
 
     private fun createNotificationChannel() {
@@ -268,11 +217,10 @@ class ScreenShareService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
-        isRunning = false
         isConnected = false
+        isSendingFrame.set(false)
         try { virtualDisplay?.release() } catch (_: Exception) {}
-        try { mediaCodec?.stop(); mediaCodec?.release() } catch (_: Exception) {}
-        try { inputSurface?.release() } catch (_: Exception) {}
+        try { imageReader?.close() } catch (_: Exception) {}
         try { mediaProjection?.stop() } catch (_: Exception) {}
         try { mqttClient?.disconnect() } catch (_: Exception) {}
         handlerThread?.quitSafely()
