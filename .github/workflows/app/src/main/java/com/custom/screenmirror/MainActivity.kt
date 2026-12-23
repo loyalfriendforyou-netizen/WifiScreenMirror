@@ -5,18 +5,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaCodec
-import android.media.MediaFormat
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.SurfaceHolder
-import android.view.SurfaceView
 import android.view.View
 import android.view.WindowManager
 import android.widget.*
@@ -27,7 +24,6 @@ import androidx.core.content.ContextCompat
 import com.hivemq.client.mqtt.MqttClient
 import com.hivemq.client.mqtt.datatypes.MqttQos
 import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient
-import java.nio.ByteBuffer
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
@@ -35,20 +31,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusText: TextView
     private lateinit var statusDot: View
     private lateinit var roomInput: EditText
-    private lateinit var surfaceView: SurfaceView
+    private lateinit var imageView: ImageView
     private lateinit var viewerContainer: FrameLayout
     private lateinit var menuScroll: ScrollView
-
     private var mqttClient: Mqtt3AsyncClient? = null
-    private var videoDecoder: MediaCodec? = null
-    private var isSurfaceReady = false
-    private var currentVideoWidth = 0
-    private var currentVideoHeight = 0
-    private val decoderLock = Any()
-
-    // Контроль целостности потока H.264
-    private var lastReceivedSeq = -1
-    private var waitForKeyFrame = true
 
     private var selectedQuality = 1 // 0 = Эконом, 1 = Стандарт, 2 = HD
     private val qualityButtons = mutableListOf<TextView>()
@@ -70,7 +56,7 @@ class MainActivity : AppCompatActivity() {
                 startService(serviceIntent)
             }
             val modeName = listOf("Эконом", "Стандарт", "HD")[selectedQuality]
-            updateStatus("Трансляция H.264 ($modeName)\nКомната: $code", "#2EA043")
+            updateStatus("Трансляция идет ($modeName)\nКомната: $code", "#2EA043")
         } else {
             updateStatus("Доступ к экрану отклонен", "#F85149")
         }
@@ -99,25 +85,13 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
         }
 
-        surfaceView = SurfaceView(this).apply {
-            holder.addCallback(object : SurfaceHolder.Callback {
-                override fun surfaceCreated(holder: SurfaceHolder) {
-                    isSurfaceReady = true
-                }
-                override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
-                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                    isSurfaceReady = false
-                    releaseDecoder()
-                }
-            })
+        imageView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
         }
-
-        val surfaceParams = FrameLayout.LayoutParams(
+        viewerContainer.addView(imageView, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            Gravity.CENTER
-        )
-        viewerContainer.addView(surfaceView, surfaceParams)
+            FrameLayout.LayoutParams.MATCH_PARENT
+        ))
 
         val btnExitViewer = TextView(this).apply {
             text = "✕ Выйти"
@@ -153,7 +127,7 @@ class MainActivity : AppCompatActivity() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val headerSub = TextView(this).apply {
-            text = "Прямая трансляция H.264 через интернет"
+            text = "Прямая трансляция экрана через интернет"
             textSize = 14f
             setTextColor(Color.parseColor("#8B949E"))
             setPadding(0, dp(4), 0, dp(20))
@@ -347,11 +321,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectToRoom(roomCode: String) {
         updateStatus("Подключение к комнате '$roomCode'...", "#D29922")
-        menuScroll.visibility = View.GONE
-        viewerContainer.visibility = View.VISIBLE
-        lastReceivedSeq = -1
-        waitForKeyFrame = true
-
         try {
             mqttClient?.disconnect()
             mqttClient = MqttClient.builder()
@@ -364,163 +333,39 @@ class MainActivity : AppCompatActivity() {
             mqttClient?.connect()?.whenComplete { _, throwable ->
                 if (throwable != null) {
                     runOnUiThread {
-                        disconnectViewer()
                         updateStatus("Ошибка сети: ${throwable.localizedMessage}", "#F85149")
                     }
                 } else {
                     mqttClient?.subscribeWith()
-                        ?.topicFilter("custom_screen_mirror/$roomCode/h264")
+                        ?.topicFilter("custom_screen_mirror/$roomCode/frame")
                         ?.qos(MqttQos.AT_MOST_ONCE)
                         ?.callback { publish ->
-                            handleIncomingH264(publish.payloadAsBytes)
+                            val bytes = publish.payloadAsBytes
+                            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            if (bmp != null) {
+                                runOnUiThread {
+                                    if (viewerContainer.visibility != View.VISIBLE) {
+                                        menuScroll.visibility = View.GONE
+                                        viewerContainer.visibility = View.VISIBLE
+                                    }
+                                    imageView.setImageBitmap(bmp)
+                                }
+                            }
                         }
                         ?.send()
 
                     runOnUiThread {
-                        updateStatus("Подключено! Ожидание потока H.264...", "#2EA043")
+                        updateStatus("Подключено! Ожидание кадров из '$roomCode'...", "#2EA043")
                     }
                 }
             }
         } catch (e: Exception) {
-            disconnectViewer()
             updateStatus("Ошибка: ${e.message}", "#F85149")
         }
     }
 
-    private fun handleIncomingH264(packet: ByteArray) {
-        if (packet.size < 6 || !isSurfaceReady) return
-
-        val packetType = packet[0].toInt() and 0xFF
-        val headerBuf = ByteBuffer.wrap(packet, 1, 4)
-        val seq = headerBuf.int
-
-        if (packetType == 0x01 && packet.size > 11) {
-            // Ключевой кадр (I-frame) с конфигурацией SPS/PPS
-            val metaBuf = ByteBuffer.wrap(packet, 5, 6)
-            val w = metaBuf.short.toInt() and 0xFFFF
-            val h = metaBuf.short.toInt() and 0xFFFF
-            val configLen = metaBuf.short.toInt() and 0xFFFF
-
-            if (w <= 0 || h <= 0 || packet.size < 11 + configLen) return
-
-            if (w != currentVideoWidth || h != currentVideoHeight || videoDecoder == null) {
-                initDecoder(w, h)
-            }
-
-            val configBytes = ByteArray(configLen)
-            System.arraycopy(packet, 11, configBytes, 0, configLen)
-
-            val frameLen = packet.size - (11 + configLen)
-            if (frameLen <= 0) return
-            val frameBytes = ByteArray(frameLen)
-            System.arraycopy(packet, 11 + configLen, frameBytes, 0, frameLen)
-
-            // Раздельная подача SPS/PPS и ключевого кадра
-            feedDecoder(configBytes, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
-            feedDecoder(frameBytes, MediaCodec.BUFFER_FLAG_KEY_FRAME)
-
-            lastReceivedSeq = seq
-            waitForKeyFrame = false
-        } else if (packetType == 0x00) {
-            // Обычный P-кадр: проверяем непрерывность последовательности
-            if (videoDecoder == null || waitForKeyFrame) return
-
-            if (seq != lastReceivedSeq + 1) {
-                // Обнаружен пропуск или нарушение порядка пакетов — ждём следующий чистый I-кадр, чтобы не мазать картинку
-                waitForKeyFrame = true
-                return
-            }
-
-            val frameLen = packet.size - 5
-            if (frameLen <= 0) return
-            val frameBytes = ByteArray(frameLen)
-            System.arraycopy(packet, 5, frameBytes, 0, frameLen)
-
-            feedDecoder(frameBytes, 0)
-            lastReceivedSeq = seq
-        }
-    }
-
-    private fun initDecoder(width: Int, height: Int) {
-        synchronized(decoderLock) {
-            releaseDecoderInternal()
-            try {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        setInteger(MediaFormat.KEY_LATENCY, 1)
-                    }
-                }
-                videoDecoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
-                    configure(format, surfaceView.holder.surface, null, 0)
-                    start()
-                }
-                currentVideoWidth = width
-                currentVideoHeight = height
-
-                runOnUiThread {
-                    val containerW = viewerContainer.width
-                    val containerH = viewerContainer.height
-                    if (containerW > 0 && containerH > 0) {
-                        val scale = minOf(containerW.toFloat() / width, containerH.toFloat() / height)
-                        val params = surfaceView.layoutParams
-                        params.width = (width * scale).toInt()
-                        params.height = (height * scale).toInt()
-                        surfaceView.layoutParams = params
-                    }
-                }
-            } catch (_: Exception) {
-                videoDecoder = null
-            }
-        }
-    }
-
-    private fun feedDecoder(data: ByteArray, flags: Int) {
-        synchronized(decoderLock) {
-            val decoder = videoDecoder ?: return
-            try {
-                val inIndex = decoder.dequeueInputBuffer(10_000)
-                if (inIndex >= 0) {
-                    val inputBuffer = decoder.getInputBuffer(inIndex)
-                    inputBuffer?.clear()
-                    inputBuffer?.put(data)
-                    decoder.queueInputBuffer(inIndex, 0, data.size, System.nanoTime() / 1000, flags)
-                }
-
-                val bufferInfo = MediaCodec.BufferInfo()
-                var outIndex = decoder.dequeueOutputBuffer(bufferInfo, 0)
-                while (outIndex >= 0) {
-                    decoder.releaseOutputBuffer(outIndex, true)
-                    outIndex = decoder.dequeueOutputBuffer(bufferInfo, 0)
-                }
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    private fun releaseDecoder() {
-        synchronized(decoderLock) {
-            releaseDecoderInternal()
-        }
-    }
-
-    private fun releaseDecoderInternal() {
-        try {
-            videoDecoder?.stop()
-            videoDecoder?.release()
-        } catch (_: Exception) {}
-        videoDecoder = null
-        currentVideoWidth = 0
-        currentVideoHeight = 0
-        waitForKeyFrame = true
-        lastReceivedSeq = -1
-    }
-
     private fun disconnectViewer() {
         try { mqttClient?.disconnect() } catch (_: Exception) {}
-        releaseDecoder()
         viewerContainer.visibility = View.GONE
         menuScroll.visibility = View.VISIBLE
         updateStatus("Просмотр завершен", "#8B949E")
@@ -529,6 +374,5 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         try { mqttClient?.disconnect() } catch (_: Exception) {}
-releaseDecoder()
-}
+    }
 }
