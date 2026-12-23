@@ -36,11 +36,18 @@ class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
 
-        val roomCode = intent?.getStringExtra("ROOM_CODE") ?: "default_room"
+        val roomCode = intent?.getStringExtra("ROOM_CODE") ?: "dom77"
+        val qualityMode = intent?.getIntExtra("QUALITY_MODE", 1) ?: 1 // 0=Эконом, 1=Стандарт, 2=HD
+
+        val modeName = when (qualityMode) {
+            0 -> "Эконом"
+            2 -> "HD"
+            else -> "Стандарт"
+        }
 
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "mirror_channel")
-            .setContentTitle("Трансляция через интернет")
+            .setContentTitle("Трансляция экрана ($modeName)")
             .setContentText("Комната: $roomCode")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .build()
@@ -60,7 +67,7 @@ class ScreenShareService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && data != null) {
-            startMqttAndProjection(resultCode, data, roomCode)
+            startMqttAndProjection(resultCode, data, roomCode, qualityMode)
         } else {
             stopSelf()
         }
@@ -68,14 +75,13 @@ class ScreenShareService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startMqttAndProjection(resultCode: Int, data: Intent, roomCode: String) {
+    private fun startMqttAndProjection(resultCode: Int, data: Intent, roomCode: String, qualityMode: Int) {
         val topic = "custom_screen_mirror/$roomCode/frame"
 
         mqttClient = MqttClient.builder()
             .useMqttVersion3()
             .identifier("sender_${UUID.randomUUID()}")
             .serverHost("broker." + "emqx.io")
-
             .serverPort(1883)
             .buildAsync()
 
@@ -94,10 +100,32 @@ class ScreenShareService : Service() {
             }
         }, Handler(Looper.getMainLooper()))
 
+        // Настройки под выбранный режим качества
+        val scaleDivisor: Float
+        val frameIntervalMs: Long
+        val jpegQuality: Int
+
+        when (qualityMode) {
+            0 -> { // Эконом
+                scaleDivisor = 3.0f
+                frameIntervalMs = 110L
+                jpegQuality = 45
+            }
+            2 -> { // HD
+                scaleDivisor = 1.5f
+                frameIntervalMs = 50L
+                jpegQuality = 75
+            }
+            else -> { // Стандарт
+                scaleDivisor = 2.0f
+                frameIntervalMs = 65L
+                jpegQuality = 65
+            }
+        }
+
         val metrics = resources.displayMetrics
-        // Уменьшаем разрешение в 3 раза для стабильной работы через мобильный интернет
-        val width = metrics.widthPixels / 3
-        val height = metrics.heightPixels / 3
+        val width = (metrics.widthPixels / scaleDivisor).toInt()
+        val height = (metrics.heightPixels / scaleDivisor).toInt()
         val density = metrics.densityDpi
 
         handlerThread = HandlerThread("ScreenCaptureThread").apply { start() }
@@ -107,8 +135,7 @@ class ScreenShareService : Service() {
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            // ~8-10 FPS через интернет (кадр раз в 110 мс), чтобы не перегружать канал
-            if (now - lastFrameTime < 110 || !isConnected) {
+            if (now - lastFrameTime < frameIntervalMs || !isConnected) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -131,7 +158,7 @@ class ScreenShareService : Service() {
                 bitmap.recycle()
 
                 val out = ByteArrayOutputStream()
-                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
+                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                 croppedBitmap.recycle()
 
                 mqttClient?.publishWith()
