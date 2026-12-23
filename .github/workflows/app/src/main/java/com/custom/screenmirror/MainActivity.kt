@@ -46,6 +46,10 @@ class MainActivity : AppCompatActivity() {
     private var currentVideoHeight = 0
     private val decoderLock = Any()
 
+    // Контроль целостности потока H.264
+    private var lastReceivedSeq = -1
+    private var waitForKeyFrame = true
+
     private var selectedQuality = 1 // 0 = Эконом, 1 = Стандарт, 2 = HD
     private val qualityButtons = mutableListOf<TextView>()
 
@@ -345,6 +349,8 @@ class MainActivity : AppCompatActivity() {
         updateStatus("Подключение к комнате '$roomCode'...", "#D29922")
         menuScroll.visibility = View.GONE
         viewerContainer.visibility = View.VISIBLE
+        lastReceivedSeq = -1
+        waitForKeyFrame = true
 
         try {
             mqttClient?.disconnect()
@@ -382,35 +388,71 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handleIncomingH264(packet: ByteArray) {
-        if (packet.size < 2 || !isSurfaceReady) return
+        if (packet.size < 6 || !isSurfaceReady) return
 
         val packetType = packet[0].toInt() and 0xFF
-        val nalPayload: ByteArray
+        val headerBuf = ByteBuffer.wrap(packet, 1, 4)
+        val seq = headerBuf.int
 
-        if (packetType == 0x01 && packet.size > 5) {
-            val buf = ByteBuffer.wrap(packet, 1, 4)
-            val w = buf.short.toInt() and 0xFFFF
-            val h = buf.short.toInt() and 0xFFFF
+        if (packetType == 0x01 && packet.size > 11) {
+            // Ключевой кадр (I-frame) с конфигурацией SPS/PPS
+            val metaBuf = ByteBuffer.wrap(packet, 5, 6)
+            val w = metaBuf.short.toInt() and 0xFFFF
+            val h = metaBuf.short.toInt() and 0xFFFF
+            val configLen = metaBuf.short.toInt() and 0xFFFF
 
-            if (w > 0 && h > 0 && (w != currentVideoWidth || h != currentVideoHeight || videoDecoder == null)) {
+            if (w <= 0 || h <= 0 || packet.size < 11 + configLen) return
+
+            if (w != currentVideoWidth || h != currentVideoHeight || videoDecoder == null) {
                 initDecoder(w, h)
             }
-            nalPayload = ByteArray(packet.size - 5)
-            System.arraycopy(packet, 5, nalPayload, 0, nalPayload.size)
-        } else {
-            if (videoDecoder == null) return
-            nalPayload = ByteArray(packet.size - 1)
-            System.arraycopy(packet, 1, nalPayload, 0, nalPayload.size)
-        }
 
-        feedDecoder(nalPayload)
+            val configBytes = ByteArray(configLen)
+            System.arraycopy(packet, 11, configBytes, 0, configLen)
+
+            val frameLen = packet.size - (11 + configLen)
+            if (frameLen <= 0) return
+            val frameBytes = ByteArray(frameLen)
+            System.arraycopy(packet, 11 + configLen, frameBytes, 0, frameLen)
+
+            // Раздельная подача SPS/PPS и ключевого кадра
+            feedDecoder(configBytes, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+            feedDecoder(frameBytes, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+
+            lastReceivedSeq = seq
+            waitForKeyFrame = false
+        } else if (packetType == 0x00) {
+            // Обычный P-кадр: проверяем непрерывность последовательности
+            if (videoDecoder == null || waitForKeyFrame) return
+
+            if (seq != lastReceivedSeq + 1) {
+                // Обнаружен пропуск или нарушение порядка пакетов — ждём следующий чистый I-кадр, чтобы не мазать картинку
+                waitForKeyFrame = true
+                return
+            }
+
+            val frameLen = packet.size - 5
+            if (frameLen <= 0) return
+            val frameBytes = ByteArray(frameLen)
+            System.arraycopy(packet, 5, frameBytes, 0, frameLen)
+
+            feedDecoder(frameBytes, 0)
+            lastReceivedSeq = seq
+        }
     }
 
     private fun initDecoder(width: Int, height: Int) {
         synchronized(decoderLock) {
             releaseDecoderInternal()
             try {
-                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
+                val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        setInteger(MediaFormat.KEY_LATENCY, 1)
+                    }
+                }
                 videoDecoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
                     configure(format, surfaceView.holder.surface, null, 0)
                     start()
@@ -435,7 +477,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun feedDecoder(data: ByteArray) {
+    private fun feedDecoder(data: ByteArray, flags: Int) {
         synchronized(decoderLock) {
             val decoder = videoDecoder ?: return
             try {
@@ -444,7 +486,7 @@ class MainActivity : AppCompatActivity() {
                     val inputBuffer = decoder.getInputBuffer(inIndex)
                     inputBuffer?.clear()
                     inputBuffer?.put(data)
-                    decoder.queueInputBuffer(inIndex, 0, data.size, System.nanoTime() / 1000, 0)
+                    decoder.queueInputBuffer(inIndex, 0, data.size, System.nanoTime() / 1000, flags)
                 }
 
                 val bufferInfo = MediaCodec.BufferInfo()
@@ -472,6 +514,8 @@ class MainActivity : AppCompatActivity() {
         videoDecoder = null
         currentVideoWidth = 0
         currentVideoHeight = 0
+        waitForKeyFrame = true
+        lastReceivedSeq = -1
     }
 
     private fun disconnectViewer() {
@@ -485,6 +529,6 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         try { mqttClient?.disconnect() } catch (_: Exception) {}
-        releaseDecoder()
-    }
+releaseDecoder()
+}
 }
