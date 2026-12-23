@@ -74,7 +74,8 @@ class ScreenShareService : Service() {
         mqttClient = MqttClient.builder()
             .useMqttVersion3()
             .identifier("sender_${UUID.randomUUID()}")
-            .serverHost("https://hivemq.com")
+            .serverHost("broker." + "emqx.io")
+
             .serverPort(1883)
             .buildAsync()
 
