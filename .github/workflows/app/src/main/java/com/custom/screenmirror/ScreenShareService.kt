@@ -34,6 +34,8 @@ class ScreenShareService : Service() {
     @Volatile
     private var isRunning = false
     private var spsPpsConfig: ByteArray? = null
+    private var sequenceNumber = 0
+    private var lastSyncTime = 0L
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
@@ -82,6 +84,7 @@ class ScreenShareService : Service() {
 
     private fun startMqttAndH264(resultCode: Int, data: Intent, roomCode: String, qualityMode: Int) {
         val topic = "custom_screen_mirror/$roomCode/h264"
+        sequenceNumber = 0
 
         mqttClient = MqttClient.builder()
             .useMqttVersion3()
@@ -105,32 +108,30 @@ class ScreenShareService : Service() {
             }
         }, Handler(Looper.getMainLooper()))
 
-        // Параметры кодирования H.264 под мобильный интернет и лимиты брокера
         val targetWidth: Int
         val bitrate: Int
         val fps: Int
 
         when (qualityMode) {
-            0 -> { // Эконом (для плохого 3G/4G)
+            0 -> { // Эконом
                 targetWidth = 360
-                bitrate = 400_000
+                bitrate = 350_000
                 fps = 15
             }
-            2 -> { // HD (для стабильного 4G/Wi-Fi)
-                targetWidth = 720
-                bitrate = 1_100_000
-                fps = 25
+            2 -> { // HD
+                targetWidth = 640
+                bitrate = 900_000
+                fps = 24
             }
-            else -> { // Стандарт (оптимально для мобильной сети)
+            else -> { // Стандарт
                 targetWidth = 480
-                bitrate = 650_000
+                bitrate = 550_000
                 fps = 20
             }
         }
 
         val metrics = resources.displayMetrics
         val aspectRatio = metrics.heightPixels.toFloat() / metrics.widthPixels.toFloat()
-        // Размеры для H.264 строго должны быть кратны 16 или 2
         val width = (targetWidth / 16) * 16
         val height = (((width * aspectRatio).toInt()) / 16) * 16
         val density = metrics.densityDpi
@@ -140,7 +141,13 @@ class ScreenShareService : Service() {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1) // Ключевой кадр каждую 1 секунду
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
             }
 
             mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC).apply {
@@ -169,12 +176,24 @@ class ScreenShareService : Service() {
             stopSelf()
         }
     }
-
     private fun encodeLoop(topic: String, width: Int, height: Int) {
         val bufferInfo = MediaCodec.BufferInfo()
 
         while (isRunning) {
             val codec = mediaCodec ?: break
+
+            // Принудительно запрашиваем свежий I-кадр каждые 800 мс для быстрого восстановления при скролле
+            val now = System.currentTimeMillis()
+            if (now - lastSyncTime >= 800L) {
+                lastSyncTime = now
+                try {
+                    val params = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                    }
+                    codec.setParameters(params)
+                } catch (_: Exception) {}
+            }
+
             try {
                 val outputBufferId = codec.dequeueOutputBuffer(bufferInfo, 20_000)
                 if (outputBufferId >= 0) {
@@ -190,18 +209,13 @@ class ScreenShareService : Service() {
                         val isKeyFrame = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
 
                         if (isConfig) {
-                            // Сохраняем заголовки SPS/PPS, чтобы отдавать их перед каждым I-кадром
                             spsPpsConfig = outBytes
                         } else if (isConnected) {
+                            val seq = ++sequenceNumber
                             val payloadToSend = if (isKeyFrame && spsPpsConfig != null) {
-                                // Прикрепляем ширину/высоту (4 байта) + SPS/PPS + ключевой кадр
-                                packKeyFrameWithHeader(width, height, spsPpsConfig!!, outBytes)
+                                packKeyFrame(seq, width, height, spsPpsConfig!!, outBytes)
                             } else {
-                                // Обычный P-кадр с 1 байтом маркера (0x00)
-                                ByteArray(1 + outBytes.size).apply {
-                                    this[0] = 0x00
-                                    System.arraycopy(outBytes, 0, this, 1, outBytes.size)
-                                }
+                                packPFrame(seq, outBytes)
                             }
 
                             mqttClient?.publishWith()
@@ -219,13 +233,24 @@ class ScreenShareService : Service() {
         }
     }
 
-    // Формат ключевого пакета: [0x01] [width: 2 байта] [height: 2 байта] [SPS/PPS] [IDR Frame]
-    private fun packKeyFrameWithHeader(w: Int, h: Int, config: ByteArray, frame: ByteArray): ByteArray {
-        val buf = ByteBuffer.allocate(1 + 4 + config.size + frame.size)
+    // Ключевой кадр: [0x01] [seq: 4B] [w: 2B] [h: 2B] [configLen: 2B] [SPS/PPS] [IDR Frame]
+    private fun packKeyFrame(seq: Int, w: Int, h: Int, config: ByteArray, frame: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(1 + 4 + 2 + 2 + 2 + config.size + frame.size)
         buf.put(0x01.toByte())
+        buf.putInt(seq)
         buf.putShort(w.toShort())
         buf.putShort(h.toShort())
+        buf.putShort(config.size.toShort())
         buf.put(config)
+        buf.put(frame)
+        return buf.array()
+    }
+
+    // P-кадр: [0x00] [seq: 4B] [P-Frame]
+    private fun packPFrame(seq: Int, frame: ByteArray): ByteArray {
+        val buf = ByteBuffer.allocate(1 + 4 + frame.size)
+        buf.put(0x00.toByte())
+        buf.putInt(seq)
         buf.put(frame)
         return buf.array()
     }
