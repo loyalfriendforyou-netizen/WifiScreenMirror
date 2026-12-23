@@ -13,21 +13,22 @@ import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
 import android.os.*
 import androidx.core.app.NotificationCompat
-import org.java_websocket.WebSocket
-import org.java_websocket.handshake.ClientHandshake
-import org.java_websocket.server.WebSocketServer
+import com.hivemq.client.mqtt.MqttClient
+import com.hivemq.client.mqtt.datatypes.MqttQos
+import com.hivemq.client.mqtt.mqtt3.Mqtt3AsyncClient
 import java.io.ByteArrayOutputStream
-import java.net.InetSocketAddress
 import java.nio.ByteBuffer
+import java.util.UUID
 
 class ScreenShareService : Service() {
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
-    private var wsServer: MirrorWebSocketServer? = null
+    private var mqttClient: Mqtt3AsyncClient? = null
     private var handlerThread: HandlerThread? = null
     private var lastFrameTime = 0L
+    private var isConnected = false
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP") {
@@ -35,10 +36,12 @@ class ScreenShareService : Service() {
             return START_NOT_STICKY
         }
 
+        val roomCode = intent?.getStringExtra("ROOM_CODE") ?: "default_room"
+
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, "mirror_channel")
-            .setContentTitle("Трансляция экрана активна")
-            .setContentText("Ожидание или передача по Wi-Fi (порт 8080)")
+            .setContentTitle("Трансляция через интернет")
+            .setContentText("Комната: $roomCode")
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .build()
 
@@ -57,7 +60,7 @@ class ScreenShareService : Service() {
         }
 
         if (resultCode == Activity.RESULT_OK && data != null) {
-            startServerAndProjection(resultCode, data)
+            startMqttAndProjection(resultCode, data, roomCode)
         } else {
             stopSelf()
         }
@@ -65,10 +68,20 @@ class ScreenShareService : Service() {
         return START_NOT_STICKY
     }
 
-    private fun startServerAndProjection(resultCode: Int, data: Intent) {
-        wsServer = MirrorWebSocketServer(8080).apply {
-            isReuseAddr = true
-            start()
+    private fun startMqttAndProjection(resultCode: Int, data: Intent, roomCode: String) {
+        val topic = "custom_screen_mirror/$roomCode/frame"
+
+        mqttClient = MqttClient.builder()
+            .useMqttVersion3()
+            .identifier("sender_${UUID.randomUUID()}")
+            .serverHost("https://hivemq.com")
+            .serverPort(1883)
+            .buildAsync()
+
+        mqttClient?.connect()?.whenComplete { _, throwable ->
+            if (throwable == null) {
+                isConnected = true
+            }
         }
 
         val mpManager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
@@ -81,9 +94,9 @@ class ScreenShareService : Service() {
         }, Handler(Looper.getMainLooper()))
 
         val metrics = resources.displayMetrics
-        // Масштабируем разрешение в 2 раза для высокой скорости по Wi-Fi
-        val width = metrics.widthPixels / 2
-        val height = metrics.heightPixels / 2
+        // Уменьшаем разрешение в 3 раза для стабильной работы через мобильный интернет
+        val width = metrics.widthPixels / 3
+        val height = metrics.heightPixels / 3
         val density = metrics.densityDpi
 
         handlerThread = HandlerThread("ScreenCaptureThread").apply { start() }
@@ -93,8 +106,8 @@ class ScreenShareService : Service() {
         imageReader?.setOnImageAvailableListener({ reader ->
             val image = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
             val now = System.currentTimeMillis()
-            // Ограничение ~20 FPS (кадр раз в 50 мс)
-            if (now - lastFrameTime < 50 || wsServer?.connections?.isEmpty() == true) {
+            // ~8-10 FPS через интернет (кадр раз в 110 мс), чтобы не перегружать канал
+            if (now - lastFrameTime < 110 || !isConnected) {
                 image.close()
                 return@setOnImageAvailableListener
             }
@@ -117,10 +130,14 @@ class ScreenShareService : Service() {
                 bitmap.recycle()
 
                 val out = ByteArrayOutputStream()
-                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 65, out)
+                croppedBitmap.compress(Bitmap.CompressFormat.JPEG, 50, out)
                 croppedBitmap.recycle()
 
-                wsServer?.broadcast(out.toByteArray())
+                mqttClient?.publishWith()
+                    ?.topic(topic)
+                    ?.qos(MqttQos.AT_MOST_ONCE)
+                    ?.payload(out.toByteArray())
+                    ?.send()
             } catch (_: Exception) {
             } finally {
                 image.close()
@@ -128,7 +145,7 @@ class ScreenShareService : Service() {
         }, bgHandler)
 
         virtualDisplay = mediaProjection?.createVirtualDisplay(
-            "WifiMirrorDisplay",
+            "InternetMirrorDisplay",
             width,
             height,
             density,
@@ -152,20 +169,13 @@ class ScreenShareService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        isConnected = false
         virtualDisplay?.release()
         imageReader?.close()
         mediaProjection?.stop()
-        try { wsServer?.stop() } catch (_: Exception) {}
+        try { mqttClient?.disconnect() } catch (_: Exception) {}
         handlerThread?.quitSafely()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    private class MirrorWebSocketServer(port: Int) : WebSocketServer(InetSocketAddress(port)) {
-        override fun onOpen(conn: WebSocket?, handshake: ClientHandshake?) {}
-        override fun onClose(conn: WebSocket?, code: Int, reason: String?, remote: Boolean) {}
-        override fun onMessage(conn: WebSocket?, message: String?) {}
-        override fun onError(conn: WebSocket?, ex: Exception?) {}
-        override fun onStart() {}
-    }
 }
